@@ -64,7 +64,7 @@ It prints `PASS`, `FAIL` or `SKIP` for each threat ID and exits 1 if any test fa
 `destroy` runs `limactl delete --force`, removes the known-hosts file and the agent key, and removes the sandbox's host block from `~/.wardian/ssh_config`. It refuses to delete a Lima instance that `create` didn't make: `create` writes a `wardian-sandbox` file into the instance directory right after `limactl create`. It also refuses, naming each reason, while the sandbox's repo holds work the Mac doesn't have:
 
 - uncommitted changes to tracked files, including a submodule with changes
-- untracked files (files the repo's `.gitignore` ignores don't count, so a project without one for test caches such as `__pycache__/` and `.pytest_cache/` can't be destroyed after its tests run, until the caches are deleted)
+- untracked files (files the repo's `.gitignore` ignores don't count). Python's `__pycache__/` counts too, so a project whose `.gitignore` doesn't cover it can't be destroyed after its tests run until you add the rule or delete the directory
 - a stash
 - any tag
 - a branch, or a detached `HEAD`, whose commit no ref in the Mac repo contains

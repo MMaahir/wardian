@@ -29,11 +29,11 @@ Wardian can't check either. `create` prints a notice saying so.
 | T3 connects through `wardian-<name>` as `agent` | Pass. Status `SSH agent@127.0.0.1:60022 · Connected`. `t3 serve` ran as `agent` on `127.0.0.1:3773`. | Pass, after adding a new environment (see [Findings](#findings)). Status `SSH agent@127.0.0.1 · Connected`. |
 | `wardian push` sends the toy project with a failing test | Pass | Pass |
 | In full access, the agent installs a PyPI dependency | Pass. pytest 9.2.0 through `uv tool install pytest`. | Pass. pytest 9.2.0 in a user-space virtual environment. |
-| ...and a system package with `sudo wardian-apt` | Pass, with a caveat. In T3, `sudo wardian-apt bc` succeeded but installed nothing, because the image ships `bc`. An earlier run over SSH (below) installed `tree`, which wasn't installed. | Pass. `sudo wardian-apt figlet` installed `figlet` 2.2.5-3.1, which wasn't installed before. |
+| ...and a system package with `sudo wardian-apt` | Not shown in T3. In T3, `sudo wardian-apt bc` succeeded but installed nothing, because the image ships `bc`. The run over SSH (below) installed `tree`, which wasn't installed. | Pass. `sudo wardian-apt figlet` installed `figlet` 2.2.5-3.1, which wasn't installed before. |
 | ...fixes the test and commits on `agent/<task>` | Pass. `8341747` on `agent/longest-word`, 3 tests passed. | Pass. `7f55a8e` on `agent/unique-words`, 4 tests passed. |
 | The T3 session's environment has no host credentials | Pass. The tool shell had no AWS, Google, Cloud SDK, Anthropic, OpenAI or proxy variable, and `id` showed `agent` in group `agent` only. The T3 server's own environment holds `CLAUDE_CODE_OAUTH_TOKEN`, the sandbox's token from `/etc/wardian`, and no other credential. | Pass. Same checks. The T3 server's environment has no token at all. |
-| `wardian fetch` prints the tip SHA and flags a changed `.envrc` | Pass. The SSH run below added `.envrc`, and `fetch` listed it under the tip `278a98f`. The T3 run didn't touch `.envrc`, and `fetch` said no auto-run files changed. | Pass. Codex changed `.envrc`, and `fetch` printed `7f55a8e` and listed `.envrc`. |
-| The work is merged by that SHA | Pass. `git merge --ff-only 8341747...` in the toy repo. | Pass. `git merge --ff-only 7f55a8e...`. |
+| `wardian fetch` prints the tip SHA and flags a changed `.envrc` | `.envrc` not shown in T3. `fetch` printed the T3 branch's tip, `8341747`, and said no auto-run files changed, because the T3 run didn't touch `.envrc`. The run over SSH (below) added `.envrc`, and `fetch` listed it under the tip `278a98f`. | Pass. Codex changed `.envrc`, and `fetch` printed `7f55a8e` and listed `.envrc`. |
+| The work is merged by that SHA | Pass. `git merge --ff-only 8341747966282720e28a49f8eea1cc52f48ef786` in the toy repo. | Pass. `git merge --ff-only 7f55a8ecae5aab46480a61ad383e15b4c9eadd9b`. |
 | `wardian test` passes every threat ID in Lima | Pass. T01, T06, T07, T09 to T12 and T14 to T16 passed. T13 is CI only and skipped. | Pass. Same IDs, in Codex mode. |
 | `wardian destroy` refuses until the work is fetched, then succeeds | Pass. It refused while `agent/longest-word` wasn't in the Mac repo, then succeeded after the fetch. | Pass. It refused while `agent/unique-words` wasn't in the Mac repo, then succeeded after the fetch. |
 
@@ -45,9 +45,8 @@ Before T3 was connected, Claude Code ran in the Claude sandbox through `ssh ward
 
 ## Findings
 
-- **Untracked test caches block `destroy`.** pytest left `__pycache__/` and `.pytest_cache/` in a project with no `.gitignore` for them, and `destroy` counts untracked files as unfetched work. This is how `destroy` is meant to work. [docs/cli.md](cli.md#commands) now says so.
+- **Untracked `__pycache__/` blocks `destroy`.** Running the tests left `__pycache__/` in a project with no `.gitignore` for it, and `destroy` counts untracked files as unfetched work. This is how `destroy` is meant to work. [docs/cli.md](cli.md#commands) now says so.
 - **A rebuilt sandbox needs a new T3 environment.** After `destroy` and a new `create` with the same name, the old environment doesn't answer, and T3 says `That host reaches lima-wardian, a different machine. Add it as its own environment instead.` Adding a new environment with the same `wardian-<name>` host works. [docs/cli.md](cli.md#ssh-as-agent) now says so.
 - **`tests/test_lima_agent_ssh.py` fails while T3 is connected.** Its listener binds `127.0.0.1:3773`, which T3's server holds, so the fixture fails with `Address already in use`. With the server stopped, all 8 tests pass. [docs/cli.md](cli.md#development) and the test's docstring now say to stop it first.
-- **No pip or venv for system Python.** The image has neither `pip` nor `ensurepip`. Both agents worked around it on their own, with uv or a virtual environment.
 - **T3 checkpoint refs stay in the guest.** T3 writes commits under `refs/t3/` in the project repo. `fetch` doesn't bring them back, and `destroy` doesn't count them.
 - Both T3 threads ran with no approval, password or login prompts.
