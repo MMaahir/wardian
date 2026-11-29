@@ -16,10 +16,10 @@ GPT-6.2 Sol drove the T3 desktop app through computer use, with the developer's 
 
 | Item | Status |
 |---|---|
-| Neither the Claude nor the ChatGPT account has a connector linked | Not yet confirmed by the developer |
-| The ChatGPT account has no Codex Cloud environments or tasks | Not yet confirmed by the developer |
+| Neither the Claude nor the ChatGPT account has a connector linked | Pass. The developer found no connectors in Claude. ChatGPT's Settings → Integrations → Plugins, where OpenAI's help center says to review and disconnect connected accounts, said "You haven't installed any plugins yet". |
+| The ChatGPT account has no Codex Cloud environments or tasks | Tasks: pass. `codex cloud list` on the Mac printed `No tasks found.` (its log showed `env=<all> ... items=0`), and Codex Home showed "No chats". Environments: pass. The developer found none in Codex Cloud. |
 
-Wardian can't check either. `create` prints a notice saying so.
+Wardian can't check either, and `create` prints a notice saying so. The developer checked both on 2026-11-29.
 
 ## Results
 
