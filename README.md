@@ -57,15 +57,15 @@ your repo ── wardian push / fetch ───▶ /home/agent/project
 
 ## Status
 
-Wardian is in development. The design changed on 2026-11-20 to give agents more room (see the ADR), and the code on `main` is catching up:
+v1 is complete. The end-to-end acceptance run for issue #14 finished on 2026-11-29 and passed with both Claude and Codex in T3. [docs/acceptance.md](docs/acceptance.md) has the results. The design changed on 2026-11-20 to give agents more room, as [ADR 0001](docs/adr/0001-open-egress-instead-of-an-allowlist.md) explains.
 
-| Works on `main` | Coming |
-| --- | --- |
-| `create`, `test` and `destroy` | |
-| Open internet with private-range drops, and `sudo wardian-apt` | |
-| `wardian push` and `wardian fetch`, with the list of changed files Mac tools run on their own | |
-| One agent per sandbox (`--agent claude\|codex`), an `agent` SSH key and a T3 host block | |
-| After provisioning, SSH only after the firewall and poweroff when it fails to load; Mac-side isolation tests | |
+Works on `main`:
+
+- `create`, `test` and `destroy`
+- Open internet with private-range drops, and `sudo wardian-apt`
+- `wardian push` and `wardian fetch`, with the list of changed files Mac tools run on their own
+- One agent per sandbox (`--agent claude|codex`), an `agent` SSH key and a T3 host block
+- After provisioning, SSH only after the firewall and poweroff when it fails to load; Mac-side isolation tests
 
 ## Requirements
 
@@ -102,9 +102,9 @@ A typical session:
 
 1. `wardian create --agent claude` (or `--agent codex`) a sandbox for the project. The first time, add the `Include ~/.wardian/ssh_config` line it prints to the top of `~/.ssh/config`. Read the two notices it prints.
 2. `uv run wardian push --repo /path/to/project` sends the project's current commit to the sandbox's `main`. Push from a repo that holds only this project: git's protocol can reveal information about other objects in the repo you push from.
-3. In T3 Code, add a remote environment with the host `wardian-<name>`, which connects as `agent`, and give the agent a task. For Codex, log in first with `ssh -t wardian-<name> codex login --device-auth`. Agents work on `agent/<task>` branches.
+3. In T3 Code, add a remote environment with the host `wardian-<name>`, which connects as `agent`, and give the agent a task. For Codex, log in first with `ssh -t wardian-<name> codex login --device-auth`. Agents work on `agent/<task>` branches. After `destroy` and a new `create` with the same name, the old T3 environment stops answering, and T3 says the host reaches a different machine. Add a new environment with the same `wardian-<name>` host, as [docs/cli.md](docs/cli.md#ssh-as-agent) explains.
 4. `uv run wardian fetch --repo /path/to/project` brings the agent's branches back as `refs/wardian/<name>/agent/*`, without touching your worktree. It prints each branch's tip SHA and the changed files Mac tools run on their own, such as `.envrc` and `package.json`. Read the diff and merge that SHA.
-5. When the work is merged, `uv run wardian destroy --repo /path/to/project`. `--repo` must be the project, not this clone, or the unfetched-work check reads the wrong repo and refuses.
+5. When the work is merged, `uv run wardian destroy --repo /path/to/project`. `--repo` must be the project, not this clone, or the unfetched-work check reads the wrong repo and refuses. `destroy` counts untracked files as unfetched work, including a `__pycache__/` left by a test run. Before you run it, give the project a `.gitignore` for `__pycache__/` and `.pytest_cache/`, or delete them in the sandbox. [docs/cli.md](docs/cli.md#commands) lists everything `destroy` counts.
 
 Run the agent's code and tests in the sandbox, not on your Mac, until you've reviewed it.
 
