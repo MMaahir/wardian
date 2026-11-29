@@ -131,6 +131,7 @@ CI runs on CircleCI: the playbook is applied twice inside an Incus container on 
 - [Issue #1](https://github.com/MMaahir/wardian/issues/1): the spec
 - [docs/cli.md](docs/cli.md): the CLI, control tests, firewall and CI
 - [docs/adr/](docs/adr/): design decisions
+- [docs/acceptance.md](docs/acceptance.md): the end-to-end acceptance run with Claude and Codex in T3
 - [spike/](spike/): the hand-built sandboxes the automation is based on
 
 ## License

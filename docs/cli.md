@@ -64,7 +64,7 @@ It prints `PASS`, `FAIL` or `SKIP` for each threat ID and exits 1 if any test fa
 `destroy` runs `limactl delete --force`, removes the known-hosts file and the agent key, and removes the sandbox's host block from `~/.wardian/ssh_config`. It refuses to delete a Lima instance that `create` didn't make: `create` writes a `wardian-sandbox` file into the instance directory right after `limactl create`. It also refuses, naming each reason, while the sandbox's repo holds work the Mac doesn't have:
 
 - uncommitted changes to tracked files, including a submodule with changes
-- untracked files (files the repo's `.gitignore` ignores don't count)
+- untracked files (files the repo's `.gitignore` ignores don't count). Python's `__pycache__/` counts too, so a project whose committed `.gitignore` doesn't cover it can't be destroyed after its tests run. Delete the directory in the guest, or list it in the guest repo's `.git/info/exclude`. A new `.gitignore` rule left uncommitted in the guest blocks `destroy` too
 - a stash
 - any tag
 - a branch, or a detached `HEAD`, whose commit no ref in the Mac repo contains
@@ -144,6 +144,8 @@ Include ~/.wardian/ssh_config
 ```
 
 Then in T3, add a remote environment with the host `wardian-<name>`.
+
+T3 ties an environment to the server it first reached. After `destroy` and a new `create` with the same name, the old environment doesn't connect, and T3 says `That host reaches lima-<name>, a different machine. Add it as its own environment instead.` (`lima-<name>` is the guest's hostname). Add a new environment with the same host, and remove the old one.
 
 The key is the sandbox's own: `create` makes a new one for each sandbox, and provisioning installs its public half as the only line of `/home/agent/.ssh/authorized_keys`. `agent` owns that file and can add keys to it, which gives it nothing, because sshd limits every `agent` login the same way. `/etc/ssh/sshd_config.d/50-wardian-agent.conf` holds:
 
@@ -285,6 +287,8 @@ WARDIAN_HOSTLOOPBACK_CONTROL=1 uv run pytest tests/test_lima_hostloopback.py
 ```sh
 WARDIAN_LIMA_SANDBOX=wardian uv run pytest tests/test_lima_isolation.py tests/test_lima_agent_ssh.py tests/test_lima_git.py
 ```
+
+`tests/test_lima_agent_ssh.py` starts its own listener on `127.0.0.1:3773` in the guest, so run it before T3 connects, or stop T3's server first with `ssh wardian-<name> pkill -u agent -x t3`. While T3's server holds the port, the listener fixture fails with `Address already in use`.
 
 The Lima test files carry the `lima` pytest marker, so `uv run pytest -m lima` selects them. Without `WARDIAN_LIMA_SANDBOX`, or `WARDIAN_HOSTLOOPBACK_CONTROL=1` for the control, they are skipped.
 

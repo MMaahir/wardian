@@ -7,6 +7,9 @@ nothing in the sandbox, so run them before tests/test_lima_git.py, which
 destroys it:
 
     WARDIAN_LIMA_SANDBOX=wardian uv run pytest tests/test_lima_agent_ssh.py
+
+The listener binds T3's port, so stop T3's server in the guest first if T3
+has connected.
 """
 
 import os
