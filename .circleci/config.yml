@@ -195,20 +195,135 @@ jobs:
               /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci
 
       - run:
-          name: A ruleset that fails to load powers the container off
+          name: Boot-time firewall check, markers and kept ruleset on stop
           command: |
-            sudo incus exec "$CONTAINER" -- sh -c 'echo "this line is not nft syntax" >> /etc/nftables.conf'
+            in_container() { sudo incus exec --cwd / "$CONTAINER" -- "$@"; }
+            wait_for_boot() {
+              for _ in $(seq 60); do
+                state=$(in_container systemctl is-system-running 2>/dev/null) || true
+                case "$state" in running|degraded) break ;; esac
+                sleep 2
+              done
+              in_container systemctl is-active nftables.service
+            }
+            wait_for_stop() {
+              for _ in $(seq 60); do
+                status=$(sudo incus list "$CONTAINER" --format csv --columns s)
+                if [ "$status" = STOPPED ]; then
+                  echo "$CONTAINER stopped"
+                  return 0
+                fi
+                sleep 2
+              done
+              echo "$CONTAINER is still $status after 120 seconds"
+              return 1
+            }
+            restore_and_start() {
+              sudo incus file push --uid 0 --gid 0 --mode 0644 \
+                "$CI_TEMP/nftables.conf.orig" "$CONTAINER/etc/nftables.conf"
+              sudo incus file push --uid 0 --gid 0 --mode 0644 \
+                "$CI_TEMP/nftables.conf.sha256.orig" "$CONTAINER/var/lib/wardian/nftables.conf.sha256"
+              sudo incus file delete "$CONTAINER/var/lib/wardian/tainted" 2>/dev/null || true
+              sudo incus file delete "$CONTAINER/var/lib/wardian/apt-pending" 2>/dev/null || true
+              sudo incus file delete "$CONTAINER/var/tmp/wardian-boot-test.ran" 2>/dev/null || true
+              sudo incus start "$CONTAINER"
+              wait_for_boot
+              in_container rm -f /var/tmp/wardian-boot-test.ran
+              in_container sync
+            }
+
+            sudo incus file pull "$CONTAINER/etc/nftables.conf" "$CI_TEMP/nftables.conf.orig"
+            sudo incus file pull "$CONTAINER/var/lib/wardian/nftables.conf.sha256" "$CI_TEMP/nftables.conf.sha256.orig"
+
+            printf '%s\n' \
+              '[Unit]' \
+              'Description=Wardian CI boot order marker' \
+              'Requires=systemd-user-sessions.service' \
+              'After=systemd-user-sessions.service' \
+              '' \
+              '[Service]' \
+              'Type=oneshot' \
+              "ExecStart=/bin/sh -c 'touch /var/tmp/wardian-boot-test.ran && sync'" \
+              '' \
+              '[Install]' \
+              'WantedBy=multi-user.target' \
+              > "$CI_TEMP/wardian-boot-test.service"
+            sudo incus file push --uid 0 --gid 0 --mode 0644 \
+              "$CI_TEMP/wardian-boot-test.service" "$CONTAINER/etc/systemd/system/wardian-boot-test.service"
+            in_container systemctl daemon-reload
+            in_container systemctl enable wardian-boot-test.service
+            in_container rm -f /var/tmp/wardian-boot-test.ran
+            in_container sync
+
+            echo "=== 1. Good restart runs boot-test unit ==="
             sudo incus restart "$CONTAINER"
-            for _ in $(seq 60); do
-              status=$(sudo incus list "$CONTAINER" --format csv --columns s)
-              if [ "$status" = STOPPED ]; then
-                echo "$CONTAINER stopped"
-                exit 0
+            wait_for_boot
+            in_container test -f /var/tmp/wardian-boot-test.ran
+            in_container rm -f /var/tmp/wardian-boot-test.ran
+            in_container sync
+
+            echo "=== 2. Loadable change under old digest stops container before marker ==="
+            in_container sh -ec 'echo "# wardian-ci-changed" >> /etc/nftables.conf && nft -c -f /etc/nftables.conf && sync'
+            sudo incus restart "$CONTAINER"
+            wait_for_stop
+            if sudo incus file pull "$CONTAINER/var/tmp/wardian-boot-test.ran" /dev/null 2>/dev/null; then
+              echo "boot-test marker ran despite changed /etc/nftables.conf"
+              exit 1
+            fi
+            restore_and_start
+
+            echo "=== 3. Invalid syntax with matching digest stops container ==="
+            in_container sh -ec '
+              echo "this line is not nft syntax" >> /etc/nftables.conf
+              sha256sum /etc/nftables.conf | awk "{print \$1}" > /var/lib/wardian/nftables.conf.sha256
+              sync
+            '
+            sudo incus restart "$CONTAINER"
+            wait_for_stop
+            restore_and_start
+
+            echo "=== 4a. tainted marker alone stops container ==="
+            in_container sh -ec 'touch /var/lib/wardian/tainted && sync'
+            sudo incus restart "$CONTAINER"
+            wait_for_stop
+            restore_and_start
+
+            echo "=== 4b. apt-pending marker alone stops container ==="
+            in_container sh -ec 'touch /var/lib/wardian/apt-pending && sync'
+            sudo incus restart "$CONTAINER"
+            wait_for_stop
+            restore_and_start
+
+            echo "=== 5. systemctl stop nftables.service keeps inet wardian loaded ==="
+            units=(
+              ssh.socket
+              ssh.service
+              systemd-networkd.service
+              systemd-user-sessions.service
+              cron.service
+              atd.service
+            )
+            while read -r u _; do
+              [ -n "$u" ] && units+=("$u")
+            done < <(in_container systemctl list-units --type=service --state=active --plain --no-legend 'user@*.service')
+            active=()
+            for u in "${units[@]}"; do
+              if in_container systemctl is-active --quiet "$u"; then
+                active+=("$u")
               fi
-              sleep 2
             done
-            echo "$CONTAINER is still $status after 120 seconds"
-            exit 1
+            echo "Active units before stop: ${active[*]}"
+            in_container systemctl stop nftables.service
+            in_container /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T17
+            in_container systemctl start nftables.service "${active[@]}"
+            in_container systemctl is-active nftables.service
+            for u in "${active[@]}"; do
+              in_container systemctl is-active --quiet "$u" || { echo "$u failed to restart"; exit 1; }
+            done
+            if in_container test -e /run/nologin; then
+              echo "/run/nologin still exists after restarting systemd-user-sessions.service"
+              exit 1
+            fi
 
   # Removes one control at a time and passes only if the tests for that
   # control fail. The incus job shows the same tests pass with every control
@@ -255,6 +370,62 @@ jobs:
               "$CI_TEMP/no-ipv6-drop.jsonl" \
               || { echo "T06 must fail because agent and root reached the IPv6 fixture"; exit 1; }
             sudo incus exec "$CONTAINER" -- systemctl reload nftables.service
+
+      - run:
+          name: With a changed live ruleset, T17 fails
+          command: |
+            sudo incus exec "$CONTAINER" -- nft insert rule inet wardian output ip daddr 172.31.255.2 accept
+            sudo incus exec "$CONTAINER" -- \
+              /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T17 \
+              | tee "$CI_TEMP/changed-ruleset-t17.jsonl" || true
+            jq -e -s '[.[] | select(.id == "T17") | .result == "fail" and (.detail | contains("live inet wardian ruleset does not match snapshot"))] == [true]' \
+              "$CI_TEMP/changed-ruleset-t17.jsonl" \
+              || { echo "T17 must fail when the live inet wardian ruleset changes"; exit 1; }
+            sudo incus exec "$CONTAINER" -- systemctl reload nftables.service
+            sudo incus exec "$CONTAINER" -- \
+              /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T17
+
+      - run:
+          name: Mutating nftables.service ExecStartPre or ExecStop makes T15 fail
+          command: |
+            in_container() { sudo incus exec --cwd / "$CONTAINER" -- "$@"; }
+            dropin=/etc/systemd/system/nftables.service.d/50-wardian.conf
+            sudo incus file pull "$CONTAINER$dropin" "$CI_TEMP/50-wardian.conf.orig"
+            restore_dropin() {
+              sudo incus file push --uid 0 --gid 0 --mode 0644 "$CI_TEMP/50-wardian.conf.orig" "$CONTAINER$dropin"
+              in_container systemctl daemon-reload
+            }
+
+            echo "=== Mutation 1: add '-' prefix to ExecStartPre ==="
+            in_container sed -i 's|^ExecStartPre=|ExecStartPre=-|' "$dropin"
+            in_container systemctl daemon-reload
+            in_container /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T15 \
+              | tee "$CI_TEMP/t15-dash-pre.jsonl" || true
+            jq -e -s '[.[] | select(.id == "T15") | .result == "fail" and (.detail | contains("ExecStartPre"))] == [true]' \
+              "$CI_TEMP/t15-dash-pre.jsonl" \
+              || { echo "T15 must fail when ExecStartPre has a '-' prefix"; exit 1; }
+            restore_dropin
+
+            echo "=== Mutation 2: remove ExecStartPre ==="
+            in_container sed -i '/^ExecStartPre=/d' "$dropin"
+            in_container systemctl daemon-reload
+            in_container /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T15 \
+              | tee "$CI_TEMP/t15-no-pre.jsonl" || true
+            jq -e -s '[.[] | select(.id == "T15") | .result == "fail" and (.detail | contains("ExecStartPre"))] == [true]' \
+              "$CI_TEMP/t15-no-pre.jsonl" \
+              || { echo "T15 must fail when ExecStartPre is removed"; exit 1; }
+            restore_dropin
+
+            echo "=== Mutation 3: remove empty ExecStop= ==="
+            in_container sed -i '/^ExecStop=/d' "$dropin"
+            in_container systemctl daemon-reload
+            in_container /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T15 \
+              | tee "$CI_TEMP/t15-no-stop.jsonl" || true
+            jq -e -s '[.[] | select(.id == "T15") | .result == "fail" and (.detail | contains("ExecStop"))] == [true]' \
+              "$CI_TEMP/t15-no-stop.jsonl" \
+              || { echo "T15 must fail when empty ExecStop= is removed"; exit 1; }
+            restore_dropin
+            in_container /usr/bin/python3 -I /usr/local/lib/wardian/control_tests.py --env ci --only T15
 
       # Last, because it stops the container. Any change to inet wardian will
       # do: this one accepts the T06 fixture's address. CI holds a block
