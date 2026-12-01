@@ -235,19 +235,19 @@ jobs:
             sudo incus file pull "$CONTAINER/etc/nftables.conf" "$CI_TEMP/nftables.conf.orig"
             sudo incus file pull "$CONTAINER/var/lib/wardian/nftables.conf.sha256" "$CI_TEMP/nftables.conf.sha256.orig"
 
-            cat > "$CI_TEMP/wardian-boot-test.service" <<'EOF'
-            [Unit]
-            Description=Wardian CI boot order marker
-            Requires=systemd-user-sessions.service
-            After=systemd-user-sessions.service
-
-            [Service]
-            Type=oneshot
-            ExecStart=/bin/sh -c 'touch /var/tmp/wardian-boot-test.ran && sync'
-
-            [Install]
-            WantedBy=multi-user.target
-            EOF
+            printf '%s\n' \
+              '[Unit]' \
+              'Description=Wardian CI boot order marker' \
+              'Requires=systemd-user-sessions.service' \
+              'After=systemd-user-sessions.service' \
+              '' \
+              '[Service]' \
+              'Type=oneshot' \
+              "ExecStart=/bin/sh -c 'touch /var/tmp/wardian-boot-test.ran && sync'" \
+              '' \
+              '[Install]' \
+              'WantedBy=multi-user.target' \
+              > "$CI_TEMP/wardian-boot-test.service"
             sudo incus file push --uid 0 --gid 0 --mode 0644 \
               "$CI_TEMP/wardian-boot-test.service" "$CONTAINER/etc/systemd/system/wardian-boot-test.service"
             in_container systemctl daemon-reload
