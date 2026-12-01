@@ -45,14 +45,7 @@
     argv: [visudo, -c]
   changed_when: false
 
-- name: Create the snapshot directory
-  ansible.builtin.file:
-    path: /var/lib/wardian
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
-
+# /var/lib/wardian and nftables.conf.sha256 come from the nftables role.
 # -s leaves out counter values, so the listing changes only when a rule,
 # set or chain does.
 - name: Read the loaded ruleset
@@ -65,20 +58,6 @@
   ansible.builtin.copy:
     content: "{{ wardian_apt_ruleset.stdout }}\n"
     dest: /var/lib/wardian/inet-wardian.nft
-    owner: root
-    group: root
-    mode: "0644"
-
-- name: Hash the ruleset file
-  ansible.builtin.stat:
-    path: /etc/nftables.conf
-    checksum_algorithm: sha256
-  register: wardian_apt_conf
-
-- name: Record the ruleset file's hash
-  ansible.builtin.copy:
-    content: "{{ wardian_apt_conf.stat.checksum }}\n"
-    dest: /var/lib/wardian/nftables.conf.sha256
     owner: root
     group: root
     mode: "0644"

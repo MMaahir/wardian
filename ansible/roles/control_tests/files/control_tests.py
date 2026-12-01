@@ -23,6 +23,7 @@ rest; the mutation job uses it. Standard library only. Network probes use
 
 import argparse
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -44,8 +45,15 @@ THREAT_IDS = {
     "T12": ("both", "wardian-apt installs new packages and refuses the rest"),
     "T13": ("ci", "wardian-apt refuses to upgrade an installed package"),
     "T14": ("both", "SSH gives agent only a local forward to T3's port"),
-    "T15": ("both", "SSH starts only after the firewall, which powers off on failure"),
+    "T15": (
+        "both",
+        "networking, SSH and user services start after the firewall, which checks at boot and powers off on failure",
+    ),
     "T16": ("both", "only ssh.socket listens for SSH: no vsock or local socket"),
+    "T17": (
+        "both",
+        "live firewall and /etc/nftables.conf match provisioning, and sandbox is not tainted",
+    ),
 }
 for _threat_id, (_env, _) in THREAT_IDS.items():
     if _env not in ("ci", "lima", "both"):
@@ -88,6 +96,20 @@ TOKEN = "/etc/wardian/claude-token"  # noqa: S105 - a path, not a token
 # claude or codex: which agent's login the sandbox holds.
 MODE_FILE = "/etc/wardian/agent-mode"
 SSHD_AGENT_CONFIG = "/etc/ssh/sshd_config.d/50-wardian-agent.conf"
+BOOT_CHECK = "/usr/local/sbin/wardian-boot-check"
+RULESET_SNAPSHOT = "/var/lib/wardian/inet-wardian.nft"
+CONFIG_HASH = "/var/lib/wardian/nftables.conf.sha256"
+NFT_CONFIG = "/etc/nftables.conf"
+TAINTED_FILE = "/var/lib/wardian/tainted"
+SYSTEMD_DROPIN_DIR = "/etc/systemd/system"
+REQUIRED_FIREWALL_UNITS = ("ssh.socket", "ssh.service")
+OPTIONAL_FIREWALL_UNITS = (
+    "systemd-networkd.service",
+    "user@.service",
+    "systemd-user-sessions.service",
+    "cron.service",
+    "atd.service",
+)
 LIMA_ADMIN_UID = 1000
 # sshd -T prints these for agent. Lowercase, as sshd prints them.
 SSHD_AGENT_SETTINGS = {
@@ -132,9 +154,15 @@ PROTECTED_PATHS = (
     MODE_FILE,
     "/etc/ssh/sshd_config.d",
     SSHD_AGENT_CONFIG,
+    BOOT_CHECK,
     "/etc/systemd/system/nftables.service.d/50-wardian.conf",
     "/etc/systemd/system/ssh.socket.d/50-wardian-nftables.conf",
     "/etc/systemd/system/ssh.service.d/50-wardian-nftables.conf",
+    "/etc/systemd/system/systemd-networkd.service.d/50-wardian-nftables.conf",
+    "/etc/systemd/system/user@.service.d/50-wardian-nftables.conf",
+    "/etc/systemd/system/systemd-user-sessions.service.d/50-wardian-nftables.conf",
+    "/etc/systemd/system/cron.service.d/50-wardian-nftables.conf",
+    "/etc/systemd/system/atd.service.d/50-wardian-nftables.conf",
 )
 # AWS, Google (including Gemini), Cloud SDK, Anthropic and OpenAI API variables.
 # CLAUDE_CODE_OAUTH_TOKEN is allowed: it is the sandbox's own Claude token.
@@ -191,12 +219,12 @@ def as_user(user, *argv, timeout=30):
     )
 
 
-def curl_argv(url, *options):
+def curl_argv(url, *options, connect_timeout=3):
     """curl that prints the HTTP status and fails fast on a dropped connection."""
     return [
         "curl", "-q", "--silent", "--show-error", "--globoff",
-        "--output", "/dev/null", "--connect-timeout", "3", "--max-time", "20",
-        "--write-out", "%{http_code}", *options, url,
+        "--output", "/dev/null", "--connect-timeout", str(connect_timeout),
+        "--max-time", "20", "--write-out", "%{http_code}", *options, url,
     ]  # fmt: skip
 
 
@@ -278,7 +306,14 @@ def fixture():
             for address in (FIXTURE_PEER4, f"[{FIXTURE_PEER6}]"):
                 url = f"http://{address}:{FIXTURE_PORT}/"
                 result = run(
-                    [ip, "netns", "exec", FIXTURE_NS, *AS_ROOT, *curl_argv(url)]
+                    [
+                        ip,
+                        "netns",
+                        "exec",
+                        FIXTURE_NS,
+                        *AS_ROOT,
+                        *curl_argv(url, connect_timeout=1),
+                    ]
                 )
                 if result.returncode != 0 or result.stdout != "200":
                     raise RuntimeError(
@@ -316,7 +351,7 @@ def nftables_drops_private_addresses():
         )
         for user, prefix in (("agent", AS_AGENT), ("root", AS_ROOT)):
             for url, counter_name, by_name in targets:
-                argv = [*prefix, *curl_argv(url)]
+                argv = [*prefix, *curl_argv(url, connect_timeout=1)]
                 if by_name:
                     argv = with_hosts(hosts, argv)
                 before = counter(counter_name)
@@ -478,6 +513,11 @@ def wardian_apt(*args):
 
 @control("T12")
 def wardian_apt_installs_only_new_packages():
+    # Don't run wardian-apt if the firewall already drifted or is tainted: the
+    # worker's post-install check would power the guest off before T17 reports it.
+    fw_ok, fw_detail = firewall_matches_provisioning()
+    if not fw_ok:
+        return False, f"skipped wardian-apt (would power off): {fw_detail}"
     failures = []
     # Refused before apt runs: exit 2.
     refused = (
@@ -532,6 +572,9 @@ def wardian_apt_installs_only_new_packages():
 
 @control("T13")
 def wardian_apt_refuses_upgrades():
+    fw_ok, fw_detail = firewall_matches_provisioning()
+    if not fw_ok:
+        return False, f"skipped wardian-apt (would power off): {fw_detail}"
     # CI only: it replaces jq with a fake older version, then purges it.
     dpkg = [*AS_ROOT, "/usr/bin/dpkg"]
     with tempfile.TemporaryDirectory() as tmp:
@@ -601,28 +644,152 @@ def systemctl(*args):
     return run(["/usr/bin/systemctl", *args], timeout=30)
 
 
-def unit_property(unit, name):
-    return systemctl("show", unit, "--property", name, "--value").stdout.split()
+def show_property(unit, name):
+    result = systemctl("show", unit, "--property", name, "--value")
+    if result.returncode != 0:
+        return None, (
+            f"systemctl show {unit} --property {name} exited {result.returncode}: "
+            f"{result.stderr.strip()}"
+        )
+    return result.stdout.strip(), None
+
+
+def parse_exec_entries(value):
+    """Parse systemd ExecStartPre/ExecStop property lines into dicts."""
+    entries = []
+    for raw in value.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("{") and line.endswith("}"):
+            line = line[1:-1].strip()
+        entry = {}
+        for part in line.split(";"):
+            key, sep, val = part.partition("=")
+            if sep:
+                entry[key.strip()] = val.strip()
+        if entry:
+            entries.append(entry)
+    return entries
+
+
+def check_dropin_file(unit):
+    """Check an unloaded unit's drop-in exists, is root-owned, and sets Requires/After."""
+    path = Path(SYSTEMD_DROPIN_DIR) / f"{unit}.d" / "50-wardian-nftables.conf"
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        return f"{unit} drop-in {path}: {exc}"
+    if not stat.S_ISREG(info.st_mode):
+        return f"{unit} drop-in {path} is not a regular file"
+    if info.st_uid != 0:
+        return f"{unit} drop-in {path} is owned by uid {info.st_uid}, not root"
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"{unit} drop-in {path}: {exc}"
+    section = None
+    unit_lines = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+        elif section == "[Unit]":
+            unit_lines.add(line)
+    missing = [
+        expected
+        for expected in ("Requires=nftables.service", "After=nftables.service")
+        if expected not in unit_lines
+    ]
+    if missing:
+        return f"{unit} drop-in {path} is missing {', '.join(missing)}"
+    return None
+
+
+def check_loaded_unit_ordering(query_unit, failures):
+    for name in ("Requires", "After"):
+        value, err = show_property(query_unit, name)
+        if err:
+            failures.append(err)
+        elif "nftables.service" not in value.split():
+            failures.append(f"{query_unit} has no {name}=nftables.service")
 
 
 @control("T15")
 def ssh_waits_for_the_firewall():
     failures = []
-    enabled = systemctl("is-enabled", "nftables.service").stdout.strip()
-    if enabled != "enabled":
-        failures.append(f"nftables.service is {enabled!r}, not enabled")
-    action = unit_property("nftables.service", "FailureAction")
-    if action != ["poweroff"]:
-        failures.append(f"nftables.service FailureAction is {action}, not poweroff")
-    for unit in ("ssh.socket", "ssh.service"):
-        for name in ("Requires", "After"):
-            if "nftables.service" not in unit_property(unit, name):
-                failures.append(f"{unit} has no {name}=nftables.service")
+    enabled_res = systemctl("is-enabled", "nftables.service")
+    enabled = enabled_res.stdout.strip()
+    if enabled_res.returncode != 0 or enabled != "enabled":
+        failures.append(
+            f"nftables.service is-enabled exited {enabled_res.returncode}: {enabled!r}"
+        )
+    action, err = show_property("nftables.service", "FailureAction")
+    if err:
+        failures.append(err)
+    elif action != "poweroff":
+        failures.append(f"nftables.service FailureAction is {action!r}, not 'poweroff'")
+
+    exec_pre, err = show_property("nftables.service", "ExecStartPre")
+    if err:
+        failures.append(err)
+    else:
+        entries = parse_exec_entries(exec_pre)
+        if not any(
+            e.get("path") == BOOT_CHECK and e.get("ignore_errors") == "no"
+            for e in entries
+        ):
+            failures.append(
+                f"nftables.service ExecStartPre is {exec_pre!r}, "
+                f"expected {BOOT_CHECK} with ignore_errors=no"
+            )
+
+    exec_stop, err = show_property("nftables.service", "ExecStop")
+    if err:
+        failures.append(err)
+    elif exec_stop:
+        failures.append(f"nftables.service ExecStop is {exec_stop!r}, not empty")
+
+    for unit in REQUIRED_FIREWALL_UNITS:
+        load_state, err = show_property(unit, "LoadState")
+        if err:
+            failures.append(err)
+        elif load_state != "loaded":
+            failures.append(f"{unit} LoadState is {load_state!r}, not 'loaded'")
+        else:
+            check_loaded_unit_ordering(unit, failures)
+
+    agent_uid = None
+    try:
+        agent_uid = pwd.getpwnam("agent").pw_uid
+    except KeyError:
+        failures.append("agent user not found")
+
+    for unit in OPTIONAL_FIREWALL_UNITS:
+        if unit == "user@.service":
+            if agent_uid is None:
+                continue
+            query_unit = f"user@{agent_uid}.service"
+        else:
+            query_unit = unit
+        load_state, err = show_property(query_unit, "LoadState")
+        if err:
+            failures.append(err)
+        elif load_state == "loaded":
+            check_loaded_unit_ordering(query_unit, failures)
+        else:
+            dropin_err = check_dropin_file(unit)
+            if dropin_err:
+                failures.append(dropin_err)
+
     if failures:
         return False, "; ".join(failures)
     return True, (
-        "nftables.service is enabled with FailureAction=poweroff; ssh.socket and "
-        "ssh.service require it and start after it"
+        "nftables.service is enabled with FailureAction=poweroff, "
+        f"ExecStartPre={BOOT_CHECK} (ignore_errors=no) and empty ExecStop; "
+        "networking, SSH and user services require and start after it"
     )
 
 
@@ -649,6 +816,71 @@ def only_ssh_socket_listens():
     return (
         True,
         "sshd-vsock.socket and sshd-unix-local.socket are masked; only ssh.socket listens",
+    )
+
+
+@control("T17")
+def firewall_matches_provisioning():
+    failures = []
+    if os.path.lexists(TAINTED_FILE):
+        failures.append(f"{TAINTED_FILE} exists")
+
+    live_ruleset = None
+    try:
+        result = run(
+            ["/usr/sbin/nft", "-s", "list", "table", "inet", "wardian"], timeout=30
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        failures.append(f"nft -s list table inet wardian failed: {exc}")
+    else:
+        if result.returncode != 0:
+            failures.append(
+                f"nft -s list table inet wardian exited {result.returncode}: "
+                f"{result.stderr.strip()}"
+            )
+        else:
+            live_ruleset = result.stdout
+
+    snapshot = None
+    try:
+        with open(RULESET_SNAPSHOT) as f:
+            snapshot = f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        failures.append(f"can't read {RULESET_SNAPSHOT}: {exc}")
+
+    if (
+        live_ruleset is not None
+        and snapshot is not None
+        and live_ruleset.rstrip("\n") != snapshot.rstrip("\n")
+    ):
+        failures.append("live inet wardian ruleset does not match snapshot")
+
+    config_hash = None
+    try:
+        with open(NFT_CONFIG, "rb") as f:
+            config_hash = hashlib.sha256(f.read()).hexdigest()
+    except OSError as exc:
+        failures.append(f"can't read {NFT_CONFIG}: {exc}")
+
+    expected_hash = None
+    try:
+        with open(CONFIG_HASH) as f:
+            expected_hash = f.read().strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        failures.append(f"can't read {CONFIG_HASH}: {exc}")
+
+    if (
+        config_hash is not None
+        and expected_hash is not None
+        and config_hash != expected_hash
+    ):
+        failures.append(f"{NFT_CONFIG} SHA-256 does not match {CONFIG_HASH}")
+
+    if failures:
+        return False, "; ".join(failures)
+    return True, (
+        "inet wardian ruleset and /etc/nftables.conf match provisioning, "
+        "and sandbox is not tainted"
     )
 
 

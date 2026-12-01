@@ -17,6 +17,36 @@
   register: nftables_ruleset
   notify: Reload nftables
 
+- name: Create the state directory
+  ansible.builtin.file:
+    path: /var/lib/wardian
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Hash the ruleset file
+  ansible.builtin.stat:
+    path: /etc/nftables.conf
+    checksum_algorithm: sha256
+  register: nftables_conf
+
+- name: Record the ruleset file's hash
+  ansible.builtin.copy:
+    content: "{{ nftables_conf.stat.checksum }}\n"
+    dest: /var/lib/wardian/nftables.conf.sha256
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the firewall boot check script
+  ansible.builtin.copy:
+    src: wardian-boot-check
+    dest: /usr/local/sbin/wardian-boot-check
+    owner: root
+    group: root
+    mode: "0755"
+
 - name: Create the nftables.service drop-in directory
   ansible.builtin.file:
     path: /etc/systemd/system/nftables.service.d
@@ -25,7 +55,7 @@
     group: root
     mode: "0755"
 
-- name: Power off when the ruleset fails to load
+- name: Power off when the boot check or ruleset load fails
   ansible.builtin.copy:
     src: 50-wardian.conf
     dest: /etc/systemd/system/nftables.service.d/50-wardian.conf
@@ -35,25 +65,41 @@
   register: nftables_dropin
 
 # Ubuntu's SSH is socket-activated: ssh.socket listens and starts
-# ssh.service. Both get the ordering, in case ssh.service starts on its own.
-- name: Create the SSH drop-in directories
+# ssh.service. Networking, user sessions, user services, cron and atd all get
+# the same ordering; cron and atd drop-ins are installed ahead of time so
+# packages agent installs later with wardian-apt are covered too.
+- name: Create the firewall ordering drop-in directories
   ansible.builtin.file:
     path: "/etc/systemd/system/{{ item }}.d"
     state: directory
     owner: root
     group: root
     mode: "0755"
-  loop: [ssh.socket, ssh.service]
+  loop:
+    - ssh.socket
+    - ssh.service
+    - systemd-networkd.service
+    - user@.service
+    - systemd-user-sessions.service
+    - cron.service
+    - atd.service
 
-- name: Start SSH only after the firewall
+- name: Start networking, SSH and user services only after the firewall
   ansible.builtin.copy:
     src: 50-wardian-nftables.conf
     dest: "/etc/systemd/system/{{ item }}.d/50-wardian-nftables.conf"
     owner: root
     group: root
     mode: "0644"
-  loop: [ssh.socket, ssh.service]
-  register: nftables_ssh_ordering
+  loop:
+    - ssh.socket
+    - ssh.service
+    - systemd-networkd.service
+    - user@.service
+    - systemd-user-sessions.service
+    - cron.service
+    - atd.service
+  register: nftables_ordering
 
 # The kernel tracks connections only while a loaded rule uses conntrack, and
 # on a fresh guest none does. When the drop policy loads, the kernel picks up
@@ -78,7 +124,7 @@
     name: nftables.service
     enabled: true
     state: started
-    daemon_reload: "{{ nftables_dropin is changed or nftables_ssh_ordering is changed }}"
+    daemon_reload: "{{ nftables_dropin is changed or nftables_ordering is changed }}"
 
 - name: Load the ruleset now
   ansible.builtin.meta: flush_handlers

@@ -1,0 +1,50 @@
+#!/bin/sh
+# Runs as nftables.service ExecStartPre. Fails (triggering FailureAction=poweroff)
+# if wardian-apt left a marker behind or /etc/nftables.conf no longer matches the
+# SHA-256 recorded during provisioning.
+set -eu
+
+STATE_DIR=/var/lib/wardian
+NFT_CONF=/etc/nftables.conf
+DIGEST_FILE="$STATE_DIR/nftables.conf.sha256"
+
+fail() {
+	msg="wardian-boot-check: $1"
+	printf '%s\n' "$msg" >&2 2>/dev/null || true
+	# /dev/hvc0 backs Lima vz's serialv.log (Ubuntu's default cmdline doesn't
+	# attach console=hvc0, so /dev/console and /dev/kmsg don't reach it).
+	for dev in /dev/console /dev/kmsg /dev/hvc0; do
+		if [ -c "$dev" ]; then
+			(printf '%s\n' "$msg" > "$dev") 2>/dev/null || true
+		fi
+	done
+	exit 1
+}
+
+if [ -e "$STATE_DIR/tainted" ] || [ -L "$STATE_DIR/tainted" ]; then
+	fail "$STATE_DIR/tainted exists"
+fi
+
+if [ -e "$STATE_DIR/apt-pending" ] || [ -L "$STATE_DIR/apt-pending" ]; then
+	fail "$STATE_DIR/apt-pending exists"
+fi
+
+if [ ! -f "$NFT_CONF" ] || [ ! -r "$NFT_CONF" ]; then
+	fail "cannot read $NFT_CONF"
+fi
+
+if [ ! -f "$DIGEST_FILE" ] || [ ! -r "$DIGEST_FILE" ]; then
+	fail "cannot read $DIGEST_FILE"
+fi
+
+expected=$(/usr/bin/cat "$DIGEST_FILE" 2>/dev/null) || fail "cannot read $DIGEST_FILE"
+if [ -z "$expected" ]; then
+	fail "$DIGEST_FILE is empty"
+fi
+
+sum_output=$(/usr/bin/sha256sum "$NFT_CONF" 2>/dev/null) || fail "cannot hash $NFT_CONF"
+actual=${sum_output%%[[:space:]]*}
+
+if [ "$actual" != "$expected" ]; then
+	fail "$NFT_CONF digest mismatch"
+fi

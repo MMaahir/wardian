@@ -39,10 +39,12 @@ APT_GET = [
 ]  # fmt: skip
 # /run is root's, so agent can't create or replace the lock file.
 LOCK = "/run/wardian-apt.lock"
-# The wardian_apt role writes both after provisioning.
+# The nftables role writes CONFIG_HASH; wardian_apt writes RULESET_SNAPSHOT.
 RULESET_SNAPSHOT = "/var/lib/wardian/inet-wardian.nft"
 CONFIG_HASH = "/var/lib/wardian/nftables.conf.sha256"
 NFT_CONFIG = "/etc/nftables.conf"
+APT_PENDING = "/var/lib/wardian/apt-pending"
+TAINTED = "/var/lib/wardian/tainted"
 # In `apt-get -s` output, an Inst line with the installed version in brackets
 # upgrades, downgrades or reinstalls a package. Remv and Purg remove one.
 CHANGES_INSTALLED = re.compile(r"Inst \S+ \[|Remv |Purg ")
@@ -95,6 +97,40 @@ def firewall_unchanged():
     )
 
 
+def fsync_dir(path):
+    """Fsync a directory so file creations and removals survive forced poweroff."""
+    dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def write_marker(path, content="", exclusive=False):
+    """Write a marker file and fsync both the file and its directory."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+    flags |= os.O_EXCL if exclusive else os.O_TRUNC
+    fd = os.open(path, flags, 0o644)
+    try:
+        data = content.encode()
+        while data:
+            written = os.write(fd, data)
+            data = data[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_dir(os.path.dirname(path))
+
+
+def remove_marker(path):
+    """Remove a marker file and fsync its directory."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    fsync_dir(os.path.dirname(path))
+
+
 def check_firewall():
     """Power the sandbox off unless the firewall matches the snapshot."""
     try:
@@ -103,6 +139,10 @@ def check_firewall():
         reason = "the firewall no longer matches its snapshot"
     except Exception as exc:  # noqa: BLE001 - any failure to check is a mismatch
         reason = f"can't check the firewall: {exc!r}"
+    try:
+        write_marker(TAINTED, f"{reason}\n")
+    except Exception as exc:  # noqa: BLE001 - power off even if marking fails
+        say(f"wardian-apt: can't write {TAINTED}: {exc!r}")
     if power_off():
         say(f"wardian-apt: {reason}. Powering off.")
     else:
@@ -136,16 +176,16 @@ def power_off():
 
 
 def install(names):
-    """Update, simulate, then install. Return the exit code."""
+    """Update, simulate, then install. Return (exit_code, apt_pending_written)."""
     if apt_get("update").returncode != 0:
         say("wardian-apt: apt-get update failed")
-        return 1
+        return 1, False
     simulation = apt_get(
         "-s", "install", "--no-install-recommends", "--", *names, capture=True
     )
     if simulation.returncode != 0:
         say((simulation.stdout + simulation.stderr).rstrip("\n"))
-        return 1
+        return 1, False
     changes = changes_to_installed(simulation.stdout)
     if changes:
         say(
@@ -153,12 +193,26 @@ def install(names):
             + "\n  ".join(changes)
             + f"\n{RECREATE_HINT}"
         )
-        return 3
-    return apt_get(
-        "install", "-y", "--no-remove", "--no-install-recommends",
-        "-o", "Dpkg::Options::=--force-confold",
-        "--", *names,
-    ).returncode  # fmt: skip
+        return 3, False
+    try:
+        write_marker(APT_PENDING, " ".join(names) + "\n", exclusive=True)
+    except FileExistsError:
+        say(
+            f"wardian-apt: refusing: {APT_PENDING} already exists "
+            f"(a previous install did not finish). {RECREATE_HINT}"
+        )
+        return 1, False
+    except OSError as exc:
+        say(f"wardian-apt: can't write {APT_PENDING}: {exc!r}")
+        return 1, False
+    return (
+        apt_get(
+            "install", "-y", "--no-remove", "--no-install-recommends",
+            "-o", "Dpkg::Options::=--force-confold",
+            "--", *names,
+        ).returncode,
+        True,
+    )  # fmt: skip
 
 
 def main(argv):
@@ -167,10 +221,14 @@ def main(argv):
     os.umask(0o022)
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
+    pending_written = False
     try:
-        code = install(names)
+        code, pending_written = install(names)
     finally:
         firewall_ok = check_firewall()
+    # Keep apt-pending if apt-get install was killed by a signal (code < 0).
+    if firewall_ok and pending_written and code >= 0:
+        remove_marker(APT_PENDING)
     code = code if firewall_ok else 4
     # Written then renamed, so the front end never reads a partial file.
     with open(f"{status_file}.tmp", "w") as f:
